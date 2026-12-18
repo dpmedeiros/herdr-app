@@ -3,15 +3,18 @@ import { execFile } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { THEME, defineActivityTests, driver, type Exec as ActivityExec, type Mounted, type Term as ActivityTerm, type Win } from "./helper-activity";
 
 const source = (await readFile(new URL("../defaults/mods/sheet-side/agents.js", import.meta.url), "utf8"))
   .replace(/^import .*;\n/gm, "").replace(/^export /gm, "");
 
+// Each call is kept as [method, ...args], with an object argument as its type: what a style or a tooltip said.
 function element() {
-  const node = { id: "", children: [] as any[] };
+  const node = { id: "", children: [] as any[], calls: [] as unknown[][] };
   const el: any = new Proxy(node, { get: (_, method) => {
     if (method === "node") return node;
     return (...args: any[]) => {
+      node.calls.push([String(method), ...args.map(arg => arg === null || typeof arg !== "object" && typeof arg !== "function" ? arg : typeof arg)]);
       if (method === "id") node.id = args[0];
       if (method === "on_click") (node as any).click = args[0];
       if (method === "spin") (node as any).spin = true;
@@ -52,8 +55,11 @@ type Exec = (...args: any[]) => Promise<{ stdout: string }>;
 // which section each agent sits in, each row's text, and what clicking a row runs. `helpers` are the
 // subagent rows in order; `lookup()` runs the background lookups the render spawned and `again()` renders
 // once more, as the sidebar does after one. `calls` are the exec calls the lookups made.
-// Terminals with a parent are pane-less `hc run` helpers.
-function render(terms: Term[], rail = false, exec: Exec = async () => ({ stdout: "" })) {
+// Terminals with a parent are pane-less `hc run` helpers. `opts` is for the live-activity cases: the theme the rows are
+// drawn with, the window the mod asks about, whether the list is built as the app builds it (not as `herdr-app check`
+// does), and the cx the mod is built with (whose timers and tasks the case then drives).
+type RenderOptions = { theme?: object; window?: () => unknown; persist?: boolean; cx?: any };
+function render(terms: Term[], rail = false, exec: Exec = async () => ({ stdout: "" }), opts: RenderOptions = {}) {
   const program = { name: "Agent", key: "agent", agent: true };
   const list = terms.filter(k => !k.parent).map((k, i) => ({
     address: k.address, pane: `p-${k.address}`, tab: `tab-${k.address}`, space: "s1", space_name: "Project",
@@ -68,29 +74,33 @@ function render(terms: Term[], rail = false, exec: Exec = async () => ({ stdout:
     panes: () => list.map(a => ({ tab: a.tab, terminal: a.address, program, title: a.title })), focused: () => null,
     spaces: () => [{ tabs: list.map(a => ({ id: a.tab, name: a.title, named: true })) }],
     hc: async () => ({ code: 0 }), run: (...args: unknown[]) => runs.push(args), shared: () => null,
-    setAgentOrder() {}, window: () => null, layoutOptions: () => ({}),
+    setAgentOrder() {}, window: opts.window ?? (() => null), layoutOptions: () => ({}), checking: () => false,
     exec: (...args: unknown[]) => { calls.push(args); return exec(...args); },
-    div: element, image: element, svg: element, h_flex: element,
+    div: element, image: element, svg: element, h_flex: element, v_flex: element,
     localStorage: { getItem: (key: string) => key === "idle.open" ? "true" : null, setItem() {} },
   };
   const AgentList = new Function(...Object.keys(globals), `${source}\nreturn AgentList;`)(...Object.values(globals));
-  const cx = { spawn: (body: (cx: unknown) => Promise<void>) => spawned.push(body), notify() {}, sleep: async () => {}, timer: { every() {}, after() {} } };
-  const agentList = new AgentList(cx, false);
+  const cx = opts.cx ?? { spawn: (body: (cx: unknown) => Promise<void>) => spawned.push(body), notify() {}, sleep: async () => {}, timer: { every() {}, after() {} } };
+  const agentList = new AgentList(cx, opts.persist ?? false);
   const view = () => {
     const section = new Map<string, string>();
     const texts = new Map<string, string>();
     const clicks = new Map<string, () => void>();
     const helpers: unknown[][] = [];
+    // Every record's row, by the record's address, as the node the mod drew.
+    const records = new Map<string, any>();
     let current = "";
     const walk = (node: any) => {
       if (node?.id?.startsWith("agent-section-")) current = ["Needs you", "Done", "Working", "Idle"].find(label => textOf(node).includes(label))!;
       if (/^agent-t/.test(node?.id ?? "")) section.set(node.id.slice(6), current);
       if (/^(agent|helper)-t/.test(node?.id ?? "")) { texts.set(node.id, textOf(node)); clicks.set(node.id, node.click); }
       if (/^helper-t/.test(node?.id ?? "")) helpers.push(helperRow(node));
+      // helper-<agent>-<record's address>, and a record's address is <terminal>#<id>.
+      if (/^helper-(?!fold-).*#/.test(node?.id ?? "")) records.set(/([^-#]*#[^-]*)$/.exec(node.id)![1], node);
       (node?.children ?? []).forEach(walk);
     };
-    agentList.rows({}, rail, cx).forEach((row: any) => walk(row.node));
-    return { section, texts, clicks, helpers };
+    agentList.rows(opts.theme ?? {}, rail, cx).forEach((row: any) => walk(row.node));
+    return { section, texts, clicks, helpers, records };
   };
   let ran = 0;
   const lookup = async () => { while (ran < spawned.length) await spawned[ran++](cx); };
@@ -302,3 +312,13 @@ test("a subagent whose file exists nowhere gets six looks in the sidebar, then s
   expect(view.spawned).toHaveLength(1);
   for (const call of view.calls) expect(call.flat()).not.toContain(shell);
 }));
+
+// The live activity of a working subagent: the cases are in helper-activity.ts, shared with the Agents mod.
+// The list is built as the app builds it (persist), over terminals that the cases change between renders.
+function mountAgentList({ terms, exec, window }: { terms: ActivityTerm[]; exec: ActivityExec; window: () => Win }): Mounted {
+  const { cx, exec: counted, api } = driver(exec);
+  const view = render(terms, false, counted, { theme: THEME, window, persist: true, cx });
+  return { ...api, rows: () => view.again().records };
+}
+
+defineActivityTests("the sidebar", mountAgentList);

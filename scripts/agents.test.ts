@@ -3,11 +3,15 @@ import { execFile } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { THEME, defineActivityTests, driver, type Exec as ActivityExec, type Mounted, type Term as ActivityTerm, type Win } from "./helper-activity";
 
 const source = (await readFile(new URL("../defaults/mods/agents/main.js", import.meta.url), "utf8"))
   .replace(/^import .*;\n/gm, "").replace("export default class Agents", "class Agents");
 
-function harness(pins: string[], globals: Record<string, unknown> = {}) {
+// `initCx` is the cx the mod's init gets: a test that drives the mod's timers brings its own.
+function harness(pins: string[], extra: Record<string, unknown> = {}, initCx: unknown = { timer: { every() {} } }) {
+  // `checking` is the mod API's guard for work that a `herdr-app check` must not start; init may ask it.
+  const globals = { checking: () => false, ...extra };
   const data = new Map([["pins", JSON.stringify(pins)]]);
   const writes: unknown[] = [];
   const storage = { getItem: (k: string) => data.get(k) ?? null, setItem: (k: string, v: string) => data.set(k, v), removeItem: (k: string) => data.delete(k) };
@@ -16,7 +20,7 @@ function harness(pins: string[], globals: Record<string, unknown> = {}) {
     ...Object.values(globals),
   );
   const agents = new Agents();
-  agents.init({}, { timer: { every() {} } });
+  agents.init({}, initCx);
   return { agents, data, writes };
 }
 
@@ -101,11 +105,13 @@ test("tab labels prefer the first agent, then focused terminal, then first termi
 
 // Lightweight element descriptions: execute conditional builders and retain text,
 // without running input callbacks or pretending to exercise native GPUI layout.
+// Each call is also kept as [method, ...args], with an object argument as its type: what a style or a tooltip said.
 function element() {
-  const node = { id: "", children: [] as any[] };
+  const node = { id: "", children: [] as any[], calls: [] as unknown[][] };
   const el: any = new Proxy(node, { get: (_, method) => {
     if (method === "node") return node;
     return (...args: any[]) => {
+      node.calls.push([String(method), ...args.map(arg => arg === null || typeof arg !== "object" && typeof arg !== "function" ? arg : typeof arg)]);
       if (method === "id") node.id = args[0];
       if (method === "on_click") (node as any).click = args[0];
       if (method === "bg") (node as any).bg = args[0];
@@ -666,3 +672,35 @@ test("a hidden record that waits for the user keeps its idle agent, and the agen
   expect(child.section.get("t1")).toBe("Needs you");
   expect(child.texts.get("sub-t3")).toContain("!");
 });
+
+// The live activity of a working subagent: the cases are in helper-activity.ts, shared with the sidebar's list.
+// The mod is mounted over terminals that the cases change between renders, with the cx its init and its renders get.
+function mountAgents({ terms, exec, window }: { terms: ActivityTerm[]; exec: ActivityExec; window: () => Win }): Mounted {
+  const { cx, exec: counted, api } = driver(exec);
+  const program = { name: "Claude Code", key: "claude", agent: true };
+  const list = () => terms.map((k, i) => ({
+    address: k.address, pane: `p-${k.address}`, tab: `tab-${k.address}`, space: "s1", space_name: "Project",
+    program, title: `Task ${k.address}`, status: "idle", seq: i,
+  }));
+  const { agents } = harness([], {
+    agents: list,
+    terminals: () => terms.map(k => ({ address: k.address, parent: null, state: "live", status: "idle", program, labels: {}, report: { app: k.app }, foreground: { pid: 7 }, records: k.records ?? {} })),
+    panes: () => list().map(a => ({ tab: a.tab, terminal: a.address, program, title: a.title })), focused: () => null,
+    spaces: () => [{ tabs: list().map(a => ({ id: a.tab, name: a.title, named: true })) }],
+    layout: () => ({ id: "sidebar", size: { px: 268 } }), shared: () => "priority",
+    theme: () => THEME, setAgentOrder() {}, window, exec: counted,
+    div: element, v_flex: element, h_flex: element, svg: element, image: element,
+  }, cx);
+  function rows() {
+    const records = new Map<string, any>();
+    const walk = (node: any) => {
+      if (/^sub-.*#/.test(node?.id ?? "")) records.set(node.id.slice(4), node);
+      (node?.children ?? []).forEach(walk);
+    };
+    walk(agents.render(cx).node);
+    return records;
+  }
+  return { ...api, rows };
+}
+
+defineActivityTests("the agents list", mountAgents);

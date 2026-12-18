@@ -91,6 +91,114 @@ const SUBAGENT_RECORDS = new Map([
   ["hermes", () => true],
 ]);
 const subagentRecord = (app, id) => SUBAGENT_RECORDS.get(app)?.(id) ?? false;
+
+// What a working subagent does now: its last complete tool call, read from the end of its transcript.
+// $@ are the subagents' file stems: the path of agent-<id>, to which .jsonl and .meta.json are added. Prints a line
+// per transcript, led by its position in $@: alone when the meta file says the subagent finished, else the tool's
+// name and its input's file_path, description and pattern, tab-separated and still JSON-escaped, which the mod
+// turns into a phrase. Nothing else of the call is printed (a Bash command, an edit's text, written content and an
+// agent's prompt can hold secrets), and nothing for a transcript that is missing, unreadable or has no tool call
+// in its last 512 KB.
+// A line is the call's only if its own top-level type is "assistant": a user, api-request or attachment line can
+// quote or nest an assistant's, in a string or as an object. So awk walks the lines that mention tool_use, newest
+// first, tracking brackets: it splits each at quotes, where a quote after an odd run of backslashes is escaped.
+// The line the window cuts in half and a last line without its newline, which is still being written, are left out.
+const ACTIVITY = String.raw`n=0
+for stem; do
+n=$((n+1))
+meta=$stem.meta.json; log=$stem.jsonl
+if [ -f "$meta" ] && grep -Eq '"finished"[[:space:]]*:[[:space:]]*true' "$meta"; then echo "$n"; continue; fi
+[ -f "$log" ] && [ -r "$log" ] || continue
+size=$(wc -c <"$log"); cut=0; [ $((size)) -gt 524288 ] && cut=1
+open=0; [ -n "$(tail -c 1 "$log")" ] && open=1
+tail -c 524288 "$log" | LC_ALL=C awk -v n="$n" -v cut="$cut" -v open="$open" '
+function inblock() { return keys[1] == "message" && keys[2] == "content" && kind[3] == "a" }
+function token(s) {
+  if (kind[d] == "o" && ek[d]) { keys[d] = s; ek[d] = 0 }
+  else if (d == 1) { if (keys[1] == "type") top = s }
+  else if (d == 4 && kind[4] == "o" && inblock()) {
+    if (keys[4] == "type") bt = s
+    else if (keys[4] == "name") bn = s
+  } else if (d == 5 && kind[5] == "o" && inblock() && keys[4] == "input") {
+    if (keys[5] == "file_path") fp = s
+    else if (keys[5] == "description") ds = s
+    else if (keys[5] == "pattern") pt = s
+  }
+}
+function structure(p,   j, c) {
+  for (j = 1; j <= length(p); j++) {
+    c = substr(p, j, 1)
+    if (c == "{" || c == "[") {
+      d++; kind[d] = (c == "{") ? "o" : "a"; ek[d] = (c == "{")
+      if (d == 4 && c == "{" && inblock()) { bt = ""; bn = ""; fp = ""; ds = ""; pt = "" }
+    } else if (c == "}" || c == "]") {
+      if (d == 4 && c == "}" && inblock() && bt == "tool_use" && !found) { found = 1; fn = bn; ffp = fp; fds = ds; fpt = pt }
+      d--
+    } else if (c == "," && kind[d] == "o") ek[d] = 1
+  }
+}
+function scan(line,   parts, np, i, str, instr, escaped) {
+  d = 0; found = 0; top = ""
+  split("", kind); split("", ek); split("", keys)
+  np = split(line, parts, "\"")
+  for (i = 1; i <= np; i++) {
+    if (!instr) {
+      structure(parts[i])
+      if (i < np) { instr = 1; str = "" }
+    } else {
+      if (i == np) return 0
+      escaped = match(parts[i], /\\+$/) && RLENGTH % 2 == 1
+      if (length(str) < 2000) str = str parts[i] (escaped ? "\"" : "")
+      if (escaped) continue
+      instr = 0
+      token(str)
+    }
+  }
+  return found && top == "assistant" && d == 0
+}
+cut && NR == 1 { next }
+/"tool_use"/ { cand[++nc] = $0; at[nc] = NR }
+END {
+  for (i = nc; i > 0; i--) {
+    if (open && at[i] == NR) continue
+    if (scan(cand[i])) { printf "%d\t%s\t%s\t%s\t%s\n", n, fn, ffp, fds, fpt; break }
+  }
+}'
+done; true`;
+const ACTIVITY_VERBS = new Map([["Read", "Reading"], ["Edit", "Editing"], ["Write", "Writing"]]);
+const ACTIVITY_MAX = 120;
+
+// The machine of an address (`vps/t7`), null for this computer.
+function machineOf(address) {
+  return address.includes("/") ? address.split("/")[0] : null;
+}
+
+function unescapeJson(raw) {
+  try { return JSON.parse(`"${raw}"`); } catch { return ""; }
+}
+
+// What the tool call does, in words that never include its command, text or prompt.
+function toolPhrase({ name, file, description, pattern }) {
+  const base = file.split(/[\\/]/).pop();
+  if (name === "Bash") return description || "Running a command";
+  if ((name === "Agent" || name === "Task") && description) return description;
+  if (name === "Grep" && pattern) return `Searching for ${pattern}`;
+  if (name === "Glob" && pattern) return `Finding ${pattern}`;
+  if (ACTIVITY_VERBS.has(name) && base) return `${ACTIVITY_VERBS.get(name)} ${base}`;
+  return `Using ${name}`;
+}
+
+// A newline becomes a space and the other control characters, an escape sequence among them, go.
+function tidy(text) {
+  return text.replace(/\n/g, " ").replace(/[\u0000-\u001f\u007f-\u009f]/g, "").trim();
+}
+
+// One line of at most ACTIVITY_MAX characters, safe to draw. Cut here and not in the shell, whose idea of a
+// character depends on the locale.
+function activityPhrase(tool) {
+  const phrase = tidy(toolPhrase(tool)) || tidy(`Using ${tool.name}`);
+  return phrase.slice(0, ACTIVITY_MAX).replace(/[\uD800-\uDBFF]$/, "");
+}
 const SORTS = [
   { id: "priority", label: "Priority", icon: "clock" },
   { id: "grouped", label: "Grouped by space", icon: "layers" },
@@ -131,6 +239,11 @@ export default class Agents extends View {
     this.loading = new Set();
     this.recs = new Map();
     this.waits = new Set();
+    // "<agent address>#<record id>" -> what that working subagent is doing, as the last look at its transcript said.
+    this.activity = new Map();
+    // The machines whose activity look has not come back: one at a time, so a slow machine is not piled onto.
+    this.asking = new Set();
+    cx.timer.every(4000, (cx) => this.poll(cx));
   }
 
   // Looks up the subagents of `address` that render() met for the first time. The file can
@@ -150,15 +263,16 @@ export default class Agents extends View {
 
   // How many looks the least lucky of `ids` has had, 0 when none needs another.
   async loadMeta(address, { ids }) {
-    const machine = address.includes("/") ? address.split("/")[0] : null;
+    const machine = machineOf(address);
     let out = "";
     try { out = (await exec("sh", ["-c", META, "sh", ...ids], { on: machine, timeout: 8000 })).stdout ?? ""; } catch {}
     for (const line of out.split("\n")) {
-      const m = /agent-([0-9a-z]+)\.meta\.json:(\{.*\})\s*$/.exec(line);
+      // `stem` is where the subagent's files are: its transcript sits at stem.jsonl, beside this meta file.
+      const m = /^(.+?agent-([0-9a-z]+))\.meta\.json:(\{.*\})\s*$/.exec(line);
       if (!m) continue;
       try {
-        const j = JSON.parse(m[2]);
-        this.meta.set(`${address}#${m[1]}`, { up: j.parentAgentId ?? null, name: j.description ?? null });
+        const j = JSON.parse(m[3]);
+        this.meta.set(`${address}#${m[2]}`, { up: j.parentAgentId ?? null, name: j.description ?? null, stem: m[1] });
       } catch {}
     }
     let again = 0;
@@ -172,6 +286,50 @@ export default class Agents extends View {
       else again = Math.max(again, n);
     }
     return again;
+  }
+
+  // Every 4 s, while the window shows, asks each machine what its working subagents do. Only this timer starts
+  // a look: rendering draws what the looks found.
+  poll(cx) {
+    if (!window()?.visible) return;
+    for (const [machine, subs] of this.working()) {
+      if (this.asking.has(machine)) continue;
+      this.asking.add(machine);
+      cx.spawn(async (cx) => {
+        try { await this.ask(machine, subs); } finally { this.asking.delete(machine); }
+        cx.notify();
+      });
+    }
+  }
+
+  // The working subagents whose transcript is known, as { address, stem }, by the machine that holds it.
+  working() {
+    const byMachine = new Map();
+    const live = [...this.recs.values()].flat().filter((k) => !k.ghost && k.status === "working");
+    for (const k of live) {
+      const stem = this.meta.get(k.address)?.stem;
+      if (!stem) continue;
+      const machine = machineOf(k.owner);
+      byMachine.set(machine, [...(byMachine.get(machine) ?? []), { address: k.address, stem }]);
+    }
+    return byMachine;
+  }
+
+  // One look, in one exec, at the transcripts of `subs` on `machine`. A phrase replaces the last one; a finished
+  // subagent loses it; a look that finds nothing, or fails, leaves what the row shows.
+  async ask(machine, subs) {
+    let out = "";
+    try { out = (await exec("sh", ["-c", ACTIVITY, "sh", ...subs.map((sub) => sub.stem)], { on: machine, timeout: 8000 })).stdout ?? ""; } catch {}
+    for (const line of out.split("\n")) {
+      const [position, ...fields] = line.split("\t");
+      const sub = subs[Number(position) - 1];
+      if (!sub) continue;
+      if (!fields.length) this.activity.delete(sub.address);
+      else if (fields.length === 4) {
+        const [name, file, description, pattern] = fields.map(unescapeJson);
+        this.activity.set(sub.address, activityPhrase({ name, file, description, pattern }));
+      }
+    }
   }
 
   // Each agent's sub-agent records as rows shaped like terminals, so the tree, the fold count
@@ -333,12 +491,19 @@ export default class Agents extends View {
     const st = this.kid(k);
     const pic = icon(k.program, 14, t.foreground);
     const on = k.address === shown;
+    const phrase = k.rec && st === "working" ? this.activity.get(k.address) : null;
+    const name = div()
+      .truncate()
+      .when(!phrase, (el) => el.flex_1())
+      .text_color(on ? t.foreground : k.ghost ? t.dim : t.muted)
+      .child(k.name || k.template || k.program?.name || k.address);
     return h_flex()
       .id(`sub-${k.address}`)
       .pl(39)
       .pr(8)
       .rounded(8)
-      .h(26)
+      .when(!phrase, (el) => el.h(26))
+      .when(Boolean(phrase), (el) => el.min_h(26).py(2))
       .flex_none()
       .gap(0)
       .items_center()
@@ -350,7 +515,10 @@ export default class Agents extends View {
         .when(Boolean(l), el => el.border_l(1.5).border_color(t.input))
         .when(l === "└" || l === "├", el => el.border_b(1.5).rounded_bl(6))))
       .when(Boolean(pic), el => el.child(div().mr(8).child(pic)))
-      .child(div().flex_1().truncate().text_color(on ? t.foreground : k.ghost ? t.dim : t.muted).child(k.name || k.template || k.program?.name || k.address))
+      .child(phrase
+        ? v_flex().flex_1().min_w(0).child(name)
+          .child(div().min_w(0).truncate().text_size(11).text_color(t.dim).tooltip(phrase).child(phrase))
+        : name)
       .child(this.status(t, { status: st }, compact));
   }
 
