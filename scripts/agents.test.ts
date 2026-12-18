@@ -1,5 +1,8 @@
 import { test, expect } from "bun:test";
-import { readFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 
 const source = (await readFile(new URL("../defaults/mods/agents/main.js", import.meta.url), "utf8"))
   .replace(/^import .*;\n/gm, "").replace("export default class Agents", "class Agents");
@@ -400,7 +403,7 @@ test("a subagent not seen before is looked up once, on its agent's machine; a sh
   await spawned[0](cx);
   expect(calls).toHaveLength(1);
   expect(calls[0][0]).toBe("sh");
-  expect((calls[0][1] as string[]).slice(2)).toEqual(["sh", "7"]);
+  expect((calls[0][1] as string[]).slice(2)).toEqual(["sh", SEARCH]);
   expect(calls[0][2]).toEqual({ on: "vps", timeout: 8000 });
   expect(rows([remote], "vps/t3")).toEqual([["Review", 1, "idle"], ["Search", 2, "working"]]);
   expect(spawned).toHaveLength(1);
@@ -417,6 +420,171 @@ test("a subagent whose file never shows stays under its agent, after six looks",
   expect(rows([t1], "t1")).toEqual([["Search", 1, "working"]]);
   expect(spawned).toHaveLength(1);
 });
+
+// The lookup run for real, against a throwaway HOME laid out like Claude Code's folders on the machine where the bug
+// showed: the agent (pid 7) names the session `current`, whose folder holds only an unrelated subagent, but its session
+// id changed mid-process, so its newer subagents write under `earlier`. `.claudew` is a second config folder.
+const CURRENT = ".claude/projects/-work/current";
+const EARLIER = ".claude/projects/-work/earlier";
+const OTHER_CONFIG = ".claudew/projects/-other/s2";
+const metaAt = (folder: string, id: string) => `${folder}/subagents/agent-${id}.meta.json`;
+const UNRELATED = "a0000000000000000";
+const STALE = "acabb6b12fd76869f"; // an id that kept its raw name on that machine
+const GRAND = "a3333333333333333";
+const PARENT = "a4444444444444444";
+const CHILD = "a5555555555555555";
+const SIBLING = "a6666666666666666";
+const LOST = "a7777777777777777"; // its file exists nowhere
+const IN_EARLIER = "a8888888888888888";
+const IN_OTHER = "a9999999999999999";
+const IN_CURRENT = "aaaaaaaaaaaaaaaaa";
+// A subagent record with no title: its row is named by its meta file.
+const untitled = { app: "claude-code", state: "working" };
+
+async function writeTree(home: string, tree: Record<string, object>) {
+  for (const [path, json] of Object.entries(tree)) {
+    await mkdir(dirname(join(home, path)), { recursive: true });
+    await writeFile(join(home, path), JSON.stringify(json));
+  }
+}
+
+// Runs `body` with a throwaway HOME holding the pid file, the unrelated subagent and `files`; removes it afterwards.
+async function inHome(files: Record<string, object>, body: (home: string) => Promise<void>) {
+  const home = await mkdtemp(join(tmpdir(), "herdr-agents-"));
+  try {
+    await writeTree(home, {
+      ".claude/sessions/7.json": { pid: 7, sessionId: "current" },
+      [metaAt(CURRENT, UNRELATED)]: { description: "Unrelated", spawnDepth: 1 },
+      ...files,
+    });
+    await body(home);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+}
+
+// `exec` as the mod calls it, run for real with `home` as the person's HOME. A command that exits non-zero still
+// hands back what it printed, as the mod's exec does.
+function shellIn(home: string) {
+  const env: Record<string, string | undefined> = { ...process.env, HOME: home };
+  delete env.CLAUDE_CONFIG_DIR; // a script that honored it would reach the real config folder
+  return (cmd: string, args: string[]) => new Promise<{ stdout: string }>(resolve => {
+    execFile(cmd, args, { env }, (_error, stdout) => resolve({ stdout: stdout ?? "" }));
+  });
+}
+
+// Where a subagent's meta file sits. The first row is the one place the lookup has always looked: the control that
+// shows the shell, the HOME, the fixture and the parsing work, so that a failure in the other rows is the missed file.
+const SITES: [string, string][] = [
+  ["the session folder the process names", CURRENT],
+  ["an earlier session folder than the process names", EARLIER],
+  ["another config folder", OTHER_CONFIG],
+];
+
+for (const [site, folder] of SITES) test(`a subagent without a title is named by its meta file in ${site}`, () => inHome(
+  { [metaAt(folder, STALE)]: { description: "Check the cache", spawnDepth: 1 } },
+  async home => {
+    const { calls, spawned, cx, rows } = recordsHarness(shellIn(home));
+    const t1 = claude("t1", { [STALE]: untitled });
+    expect(rows([t1], "t1")).toEqual([[STALE, 1, "working"]]);
+    await spawned[0](cx);
+    expect(rows([t1], "t1")).toEqual([["Check the cache", 1, "working"]]);
+    expect(calls).toHaveLength(1);
+    expect(spawned).toHaveLength(1);
+  }));
+
+test("a subagent is looked up even when its agent's terminal reports no pid", () => inHome(
+  { [metaAt(EARLIER, STALE)]: { description: "Check the cache", spawnDepth: 1 } },
+  async home => {
+    const { calls, spawned, cx, rows } = recordsHarness(shellIn(home));
+    const t1 = { ...claude("t1", { [STALE]: untitled }), foreground: undefined };
+    rows([t1], "t1");
+    await spawned[0](cx);
+    expect(calls).toHaveLength(1);
+    expect(rows([t1], "t1")).toEqual([["Check the cache", 1, "working"]]);
+  }));
+
+// The nesting is read from the same lookup, so it is checked where the lookup used to miss: not in the first row's folder.
+for (const [site, folder] of SITES.slice(1)) test(`a dropped parent and grandparent are named and nested from the folder of the subagent's file, in ${site}`, () => inHome({
+  [metaAt(folder, GRAND)]: { description: "Audit the cache", spawnDepth: 1 },
+  [metaAt(folder, PARENT)]: { description: "Check eviction", parentAgentId: GRAND, spawnDepth: 2 },
+  [metaAt(folder, CHILD)]: { description: "Read the log", parentAgentId: PARENT, spawnDepth: 3 },
+}, async home => {
+  const { calls, spawned, cx, rows } = recordsHarness(shellIn(home));
+  // Claude Code reports only the one still working: its parent and grandparent wait on it.
+  const t1 = claude("t1", { [CHILD]: untitled });
+  expect(rows([t1], "t1")).toEqual([[CHILD, 1, "working"]]);
+  await spawned[0](cx);
+  expect(rows([t1], "t1")).toEqual([["Audit the cache", 1, "idle"], ["Check eviction", 2, "idle"], ["Read the log", 3, "working"]]);
+  expect(calls).toHaveLength(1);
+}));
+
+test("every meta file of the folder is read in one go: a sibling that shows up later needs no look", () => inHome({
+  [metaAt(EARLIER, CHILD)]: { description: "Read the log", spawnDepth: 1 },
+  [metaAt(EARLIER, SIBLING)]: { description: "Run the linter", spawnDepth: 1 },
+}, async home => {
+  const { calls, spawned, cx, rows } = recordsHarness(shellIn(home));
+  rows([claude("t1", { [CHILD]: untitled })], "t1");
+  await spawned[0](cx);
+  const both = claude("t1", { [CHILD]: untitled, [SIBLING]: untitled });
+  expect(rows([both], "t1")).toEqual([["Read the log", 1, "working"], ["Run the linter", 1, "working"]]);
+  expect(spawned).toHaveLength(1);
+  expect(calls).toHaveLength(1);
+}));
+
+test("several unknown subagents of one agent are looked up in one exec call, wherever their files sit", () => inHome({
+  [metaAt(EARLIER, IN_EARLIER)]: { description: "Check the cache", spawnDepth: 1 },
+  [metaAt(OTHER_CONFIG, IN_OTHER)]: { description: "Read the log", spawnDepth: 1 },
+  [metaAt(CURRENT, IN_CURRENT)]: { description: "Run the linter", spawnDepth: 1 },
+}, async home => {
+  const { calls, spawned, cx, rows } = recordsHarness(shellIn(home));
+  const ids = [IN_EARLIER, IN_OTHER, IN_CURRENT];
+  const t1 = claude("t1", Object.fromEntries(ids.map(id => [id, untitled])));
+  rows([t1], "t1");
+  await spawned[0](cx);
+  expect(rows([t1], "t1")).toEqual([["Check the cache", 1, "working"], ["Read the log", 1, "working"], ["Run the linter", 1, "working"]]);
+  expect(calls).toHaveLength(1);
+  // After the script and its $0 ("sh") come the ids, in no fixed order; the agent's pid is not among them.
+  const args = calls[0][1] as string[];
+  expect(args[2]).toBe("sh");
+  expect(args.slice(3).sort()).toEqual([...ids].sort());
+}));
+
+test("of two unknown subagents, the one whose file is found keeps its name while the other gets its six looks", () => inHome(
+  { [metaAt(EARLIER, IN_EARLIER)]: { description: "Check the cache", spawnDepth: 1 } },
+  async home => {
+    const t1 = claude("t1", { [IN_EARLIER]: untitled, [LOST]: untitled });
+    const shell = shellIn(home);
+    // Each look begins by reading the rows the looks before it left.
+    const before: unknown[] = [];
+    const { calls, spawned, cx, rows } = recordsHarness((...args: [string, string[]]) => {
+      before.push(rows([t1], "t1"));
+      return shell(...args);
+    });
+    rows([t1], "t1");
+    await spawned[0](cx);
+    const named = [["Check the cache", 1, "working"], [LOST, 1, "working"]];
+    expect(before[0]).toEqual([[IN_EARLIER, 1, "working"], [LOST, 1, "working"]]);
+    expect(before.slice(1)).toEqual(Array(5).fill(named));
+    expect(calls).toHaveLength(6);
+    expect(rows([t1], "t1")).toEqual(named);
+    expect(spawned).toHaveLength(1);
+  }));
+
+test("a subagent whose file exists nowhere gets six looks, then stays directly under its agent; a shell is never looked up", () => inHome({
+  [metaAt(EARLIER, IN_EARLIER)]: { description: "Check the cache", spawnDepth: 1 },
+  [metaAt(OTHER_CONFIG, IN_OTHER)]: { description: "Read the log", spawnDepth: 1 },
+}, async home => {
+  const { calls, spawned, cx, rows } = recordsHarness(shellIn(home));
+  const shell = "b1ri45apb";
+  const t1 = claude("t1", { [LOST]: untitled, [shell]: { app: "claude-code", state: "working", title: "npm run dev" } });
+  rows([t1], "t1");
+  await spawned[0](cx);
+  expect(calls).toHaveLength(6);
+  expect(rows([t1], "t1")).toEqual([[LOST, 1, "working"]]);
+  expect(spawned).toHaveLength(1);
+  for (const call of calls) expect(call.flat()).not.toContain(shell);
+}));
 
 test("only sub-agent records get a row, judged by the app that sent them", () => {
   const { rows } = recordsHarness();
