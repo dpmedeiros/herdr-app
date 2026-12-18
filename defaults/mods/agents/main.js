@@ -66,10 +66,20 @@ const kidStatus = (k, listed) => {
 // Records are flat: who started a subagent is only in the file Claude Code keeps per subagent
 // (`parentAgentId` in agent-<id>.meta.json, beside the session's transcript). Undocumented, so
 // when it's missing or changes the rows still show, all directly under the agent.
-// $1 is the agent's pid. Prints `path:json` for every subagent of that pid's session.
-const META = `for s in "$HOME"/.claude*/sessions/"$1".json; do [ -f "$s" ] || continue
-sid=$(sed -n 's/.*"sessionId":"\\([^"]*\\)".*/\\1/p' "$s" | head -1); [ -n "$sid" ] || continue
-grep -H . "$(dirname "$(dirname "$s")")"/projects/*/"$sid"/subagents/agent-*.meta.json 2>/dev/null
+// The file is found by subagent id, not through the session the process reports: the transcript
+// folder is not always that session's, because the id can change during the process's life.
+// $@ are the subagent ids. Prints `path:json` for every subagent in the folder of each id's file,
+// once per folder, so a parent and a sibling are named by the same look.
+const META = `nl='\n'; seen=$nl
+for id; do
+case "$id" in ''|*[!0-9A-Za-z]*) continue;; esac
+for f in "$HOME"/.claude*/projects/*/*/subagents/agent-"$id".meta.json; do
+[ -f "$f" ] || continue
+d=$(dirname "$f")
+case "$seen" in *"$nl$d$nl"*) continue;; esac
+seen=$seen$d$nl
+grep -H . "$d"/agent-*.meta.json 2>/dev/null
+done
 done; true`;
 // Claude Code's subagent ids; a background shell's record has a short id and no file.
 const SUBAGENT = /^a[0-9a-f]{12,}$/;
@@ -139,12 +149,10 @@ export default class Agents extends View {
   }
 
   // How many looks the least lucky of `ids` has had, 0 when none needs another.
-  async loadMeta(address, { pid, ids }) {
+  async loadMeta(address, { ids }) {
     const machine = address.includes("/") ? address.split("/")[0] : null;
     let out = "";
-    if (pid) {
-      try { out = (await exec("sh", ["-c", META, "sh", String(pid)], { on: machine, timeout: 8000 })).stdout ?? ""; } catch {}
-    }
+    try { out = (await exec("sh", ["-c", META, "sh", ...ids], { on: machine, timeout: 8000 })).stdout ?? ""; } catch {}
     for (const line of out.split("\n")) {
       const m = /agent-([0-9a-z]+)\.meta\.json:(\{.*\})\s*$/.exec(line);
       if (!m) continue;
@@ -214,7 +222,7 @@ export default class Agents extends View {
       }
       out.set(t.address, [...nodes.values()]);
       const unknown = ids.filter((id) => app(id) === "claude-code" && !this.meta.has(`${t.address}#${id}`));
-      if (unknown.length) this.lookup(cx, t.address, { pid: t.foreground?.pid, ids: unknown });
+      if (unknown.length) this.lookup(cx, t.address, { ids: unknown });
     }
     return out;
   }
