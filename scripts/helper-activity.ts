@@ -7,13 +7,47 @@
 // whatever the mod runs through exec() must end up in the right row. What they rely on, from the contract:
 //   - the mod registers `cx.timer.every(4000, ...)`;
 //   - an exec is `exec(cmd, args, { on: machine, timeout })`, `on` null for this computer;
-//   - rows are what the test files' element() records: { id, children, calls: [method, ...args][] }.
+//   - rows are what the test files' element() records: { id, children, calls: [method, ...args][] };
+//   - the view is redrawn (cx.notify()) after a tick only when the tick added, changed or removed a phrase;
+//   - what a gone subagent left behind goes: its phrase when its record is gone from `terminals()`, and its files'
+//     whereabouts too when its whole terminal is. A tick asks about the subagents `terminals()` holds when it fires,
+//     not about those the last render saw.
 import { expect, test } from "bun:test";
-import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
+import { execFile, spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { appendFile, chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+
+// The cases run the real shell against throwaway folders: where there is no `sh`, they are skipped, not failed.
+const HAS_SH = spawnSync("sh", ["-c", "true"]).status === 0;
+
+function unreadable(file: string) {
+  try {
+    readFileSync(file);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+// Whether a file at mode 000 is out of its owner's reach here: not so for root, nor on Windows, whose modes do nothing.
+function modesHide() {
+  if (process.platform === "win32" || process.getuid?.() === 0) {
+    return false;
+  }
+  const dir = mkdtempSync(join(tmpdir(), "herdr-mode-"));
+  try {
+    const file = join(dir, "probe");
+    writeFileSync(file, "x");
+    chmodSync(file, 0o000);
+    return unreadable(file);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const MODES_HIDE = modesHide();
 
 export type Exec = (cmd: string, args: string[], opts?: { on?: string | null; timeout?: number }) => Promise<{ stdout: string }>;
 export type Win = { visible: boolean } | null;
@@ -25,6 +59,7 @@ export type Mounted = {
   calls: unknown[][]; // every exec call: the meta lookups and the activity lookups alike
   notifies(): number; // how often a task called cx.notify()
   lookup(): Promise<void>; // runs the meta lookups a render spawned, as the app does in the background
+  lookupAnyway(): Promise<unknown[]>; // the same, but what a lookup threw is handed back, as the app only logs it
   fire(): Promise<void>; // fires the 4000 ms timer once and lets what it started begin; throws when there is none
   settle(): Promise<void>; // waits for every exec and task started so far; throws what a task threw
   rows(): Map<string, any>; // renders again: the helper rows by record address ("t1#a111..."), in render order
@@ -71,12 +106,24 @@ export function driver(exec: Exec) {
     execs.push(Promise.resolve(result).then(() => {}, () => {}));
     return result;
   }
-  async function lookup() {
+  async function lookupAnyway() {
+    const thrown: unknown[] = [];
     for (let i = 0; i < queued.length; i++) {
       if (!started.has(i)) {
         started.add(i);
-        await queued[i](cx);
+        try {
+          await queued[i](cx);
+        } catch (error) {
+          thrown.push(error);
+        }
       }
+    }
+    return thrown;
+  }
+  async function lookup() {
+    const thrown = await lookupAnyway();
+    if (thrown.length) {
+      throw thrown[0];
     }
   }
   async function fire() {
@@ -97,7 +144,9 @@ export function driver(exec: Exec) {
       throw errors.shift();
     }
   }
-  const api = { timers: () => timers.map(timer => timer.ms), calls, notifies: () => notified, lookup, fire, settle };
+  const api = {
+    timers: () => timers.map(timer => timer.ms), calls, notifies: () => notified, lookup, lookupAnyway, fire, settle,
+  };
   return { cx, exec: counted as Exec, api };
 }
 
@@ -201,17 +250,31 @@ function control(at = "t1"): Sub {
 // `exec`, run for real with a throwaway HOME as the person's: one per machine, "" for this computer.
 class Shell {
   mode: "real" | "reject" | "hold" = "real";
-  held: { on: string | null; release: () => void }[] = [];
+  // How the next exec alone goes wrong, whatever the mode: it throws at once, or its stdout is not text.
+  next: "throw" | "garbage" | null = null;
+  held: { on: string | null; release: () => void; deliver: () => void }[] = [];
 
   constructor(readonly homes: Record<string, string>) {}
 
   exec: Exec = (cmd, args, opts) => {
+    const fault = this.next;
+    this.next = null;
+    if (fault === "throw") {
+      throw new Error("boom: the exec threw");
+    }
+    if (fault === "garbage") {
+      return Promise.resolve({ stdout: 42 as unknown as string });
+    }
     if (this.mode === "reject") {
       return Promise.reject(new Error("boom: the shell failed"));
     }
     const on = opts?.on ?? null;
     if (this.mode === "hold") {
-      return new Promise(resolve => this.held.push({ on, release: () => resolve({ stdout: "" }) }));
+      return new Promise(resolve => this.held.push({
+        on,
+        release: () => resolve({ stdout: "" }),
+        deliver: () => resolve(this.run(this.homes[on ?? ""], cmd, args)),
+      }));
     }
     return this.run(this.homes[on ?? ""], cmd, args);
   };
@@ -229,13 +292,25 @@ class Shell {
     });
   }
 
-  // The held execs of `on` (every machine's when omitted) come back, with nothing printed.
-  release(on?: string | null) {
+  // Takes the held execs of `on` (every machine's when omitted) off the shelf.
+  take(on?: string | null) {
     const mine = (h: { on: string | null }) => on === undefined || h.on === on;
     const go = this.held.filter(mine);
     this.held = this.held.filter(h => !mine(h));
-    for (const h of go) {
+    return go;
+  }
+
+  // They come back, with nothing printed.
+  release(on?: string | null) {
+    for (const h of this.take(on)) {
       h.release();
+    }
+  }
+
+  // They run now, against the files as they are now, and come back with what they print.
+  deliver(on?: string | null) {
+    for (const h of this.take(on)) {
+      h.deliver();
     }
   }
 }
@@ -377,6 +452,24 @@ class Scene {
 
   addRecord(sub: Sub) { this.records(sub)[sub.id] = recordOf(sub); }
 
+  // The record is gone from its terminal, as when Claude Code drops a subagent.
+  dropRecord(sub: Sub) { delete this.records(sub)[sub.id]; }
+
+  // The terminal is gone from terminals() and agents(). It is handed back for returnTerm().
+  dropTerm(address: string) {
+    const at = this.terms.findIndex(term => term.address === address);
+    return this.terms.splice(at, 1)[0];
+  }
+
+  // A terminal is back at the address, holding new records for `subs` and nothing it held before.
+  returnTerm(term: Term, ...subs: Sub[]) {
+    term.records = {};
+    this.terms.push(term);
+    for (const sub of subs) {
+      this.addRecord(sub);
+    }
+  }
+
   // As the app does: it renders what the data says, and the timer fires after.
   async tick() {
     this.m.rows();
@@ -465,6 +558,29 @@ function beside(mount: Mount, sub: Sub, check: (row: Row, s: Scene) => void | Pr
     await check(s.row(s.subs[0]), s);
     expectPhrase(s.row(s.subs[1]), "Control", "Reading control.py");
   });
+}
+
+// A call as text, its shell script shortened: what is left names the files the call is about.
+function brief(call: unknown) {
+  return JSON.stringify(call, (_key, value) => typeof value === "string" && value.length > 300 ? "<script>" : value);
+}
+
+// One tick, and how many times the view was asked to redraw during it.
+async function redraws(s: Scene) {
+  const before = s.m.notifies();
+  await s.tick();
+  return s.m.notifies() - before;
+}
+
+// One tick as the app runs it after the data changed: the mod has rendered the new data first, or has not (a block
+// that is not shown does not render, and its timer runs on).
+async function tickAfterChange(s: Scene, rendered: boolean) {
+  if (rendered) {
+    await s.tick();
+  } else {
+    await s.m.fire();
+    await s.m.settle();
+  }
 }
 
 // ---- The tool calls and the phrases they make.
@@ -594,9 +710,16 @@ const NOTHING: [string, Partial<Sub>][] = [
   ["has a meta file that says it finished, spaced the other way", { log: lines(read("/a/b.py")), meta: '{"description":"Done","spawnDepth":1,"finished": true}' }],
 ];
 
+// The first meta lookup of a subagent goes wrong in one way, and the exec is fine after.
+const FIRST_LOOKS: [string, "throw" | "garbage"][] = [
+  ["an exec that throws at once", "throw"],
+  ["an exec whose output is not text", "garbage"],
+];
+
 export function defineActivityTests(label: string, mount: Mount) {
-  const t = (name: string, body: () => Promise<void>) => test(`${label}: ${name}`, body);
-  const asUser = process.getuid?.() === 0 ? test.skip : test;
+  const shelled = HAS_SH ? test : test.skip;
+  const t = (name: string, body: () => Promise<void>) => shelled(`${label}: ${name}`, body);
+  const whereModesHide = HAS_SH && MODES_HIDE ? test : test.skip;
 
   t("registers one 4 s timer, however often it renders", () => scene(mount, [{ id: A, log: lines(read("/a/b.py")) }], async s => {
     s.m.rows(); s.m.rows(); s.m.rows();
@@ -708,15 +831,16 @@ export function defineActivityTests(label: string, mount: Mount) {
     t(`a row shows no activity for a subagent that ${what}`, () => beside(mount, { id: A, ...extra }, row => expectPlain(row, "Review")));
   }
 
-  // Not a file mode where the user is root, which reads everything.
-  asUser(`${label}: a row shows no activity for a subagent whose transcript the user has no right to read`, () => scene(mount, [
-    { id: A, title: "Review", log: lines(read("/a/b.py")) }, control(),
-  ], async s => {
-    await chmod(s.log(s.subs[0]), 0o000);
-    await s.tick();
-    expectPlain(s.row(s.subs[0]), "Review");
-    expectPhrase(s.row(s.subs[1]), "Control", "Reading control.py");
-  }));
+  // Only where a file at mode 000 is out of the user's reach: not as root, not on Windows.
+  whereModesHide(
+    `${label}: a row shows no activity for a subagent whose transcript the user has no right to read`,
+    () => scene(mount, [{ id: A, title: "Review", log: lines(read("/a/b.py")) }, control()], async s => {
+      await chmod(s.log(s.subs[0]), 0o000);
+      await s.tick();
+      expectPlain(s.row(s.subs[0]), "Review");
+      expectPhrase(s.row(s.subs[1]), "Control", "Reading control.py");
+    }),
+  );
 
   t("a row shows the activity of a subagent whose meta file says it did not finish", () => scene(mount, [
     { id: A, title: "Review", meta: { description: "Going", spawnDepth: 1, finished: false }, log: lines(read("/a/b.py")) },
@@ -1032,12 +1156,62 @@ export function defineActivityTests(label: string, mount: Mount) {
     await s.m.settle();
   }));
 
-  t("the view redraws once an exec is back", () => scene(mount, [{ id: A, title: "Review", log: lines(read("/a/b.py")) }], async s => {
-    const notified = s.m.notifies();
-    await s.tick();
+  // ---- The view redraws when a tick added, changed or removed a phrase, and only then.
+
+  t("the view redraws once a tick adds a phrase", () => scene(mount, [
+    { id: A, title: "Review", log: lines(read("/a/b.py")) },
+  ], async s => {
+    expect(await redraws(s)).toBeGreaterThan(0);
     expect(s.ticked).toHaveLength(1);
-    expect(s.m.notifies()).toBeGreaterThan(notified);
+    expectPhrase(s.row(s.subs[0]), "Review", "Reading b.py");
   }));
+
+  t("the view redraws once a tick changes a phrase", () => reviewed(
+    mount, lines(read("/a/first.py")),
+    async (_row, s) => {
+      await appendFile(s.log(s.subs[0]), lines(result("ok"), edit("/a/second.py")));
+      expect(await redraws(s)).toBeGreaterThan(0);
+      expectPhrase(s.row(s.subs[0]), "Review", "Editing second.py");
+    },
+  ));
+
+  t("the view redraws once a tick removes a phrase", () => reviewed(
+    mount, lines(read("/a/b.py")),
+    async (_row, s) => {
+      await put(s.meta(s.subs[0]), JSON.stringify({ description: "Meta 1", spawnDepth: 1, finished: true }));
+      expect(await redraws(s)).toBeGreaterThan(0);
+      expectPlain(s.row(s.subs[0]), "Review");
+    },
+  ));
+
+  t("the view does not redraw when a tick finds the phrase it already has", () => reviewed(
+    mount, lines(read("/a/b.py")),
+    async (_row, s) => {
+      expect(await redraws(s)).toBe(0);
+      expect(s.ticked).toHaveLength(2);
+      expectPhrase(s.row(s.subs[0]), "Review", "Reading b.py");
+    },
+  ));
+
+  t("the view does not redraw when a new tool call makes the phrase it already has", () => reviewed(
+    mount, lines(read("/a/b.py")),
+    async (_row, s) => {
+      await appendFile(s.log(s.subs[0]), lines(result("ok"), read("/other/b.py")));
+      expect(await redraws(s)).toBe(0);
+      expect(s.ticked).toHaveLength(2);
+      expectPhrase(s.row(s.subs[0]), "Review", "Reading b.py");
+    },
+  ));
+
+  t("the view does not redraw when a tick finds nothing for a subagent that has no phrase", () => scene(mount, [
+    { id: A, title: "Review" }, { id: B, title: "Quiet", log: lines(said("Thinking about it")) },
+  ], async s => {
+    expect(await redraws(s)).toBe(0);
+    expect(s.ticked).toHaveLength(1);
+    expectPlain(s.row(s.subs[0]), "Review");
+    expectPlain(s.row(s.subs[1]), "Quiet");
+  }));
+
 
   t("rendering alone runs no activity exec", () => scene(mount, [{ id: A, title: "Review", log: lines(read("/a/b.py")) }], async s => {
     for (let i = 0; i < 5; i++) {
@@ -1063,6 +1237,131 @@ export function defineActivityTests(label: string, mount: Mount) {
     await s.tick();
     expectPhrase(s.row(s.subs[0]), "Review", "Reading b.py");
   }, { lookup: false }));
+
+  // ---- What a subagent leaves behind when it is gone.
+
+  // A tick asks about the subagents terminals() holds as it fires: a block that is not shown renders nothing, and its
+  // timer runs on. The cases where "no render saw it go" are the ones a mod that drops what it knew only while
+  // rendering gets wrong.
+  const AFTER: [string, boolean][] = [["a render saw it go", true], ["no render saw it go", false]];
+  for (const [when, rendered] of AFTER) {
+    t(`a tick leaves a subagent whose record is gone out of its exec when ${when}`, () => scene(mount, [
+      { id: A, title: "Review", log: lines(read("/a/b.py")) }, control(),
+    ], async s => {
+      await s.tick();
+      s.dropRecord(s.subs[0]);
+      await tickAfterChange(s, rendered);
+      expect(s.ticked).toHaveLength(2);
+      expect(brief(s.ticked[1])).not.toContain(A);
+      expect(brief(s.ticked[1])).toContain(CONTROL_ID);
+    }));
+
+    t(`a tick runs no exec for a terminal that is gone when ${when}`, () => scene(mount, [
+      { id: A, title: "Review", log: lines(read("/a/b.py")) },
+    ], async s => {
+      await s.tick();
+      s.dropTerm("t1");
+      await tickAfterChange(s, rendered);
+      expect(s.ticked).toHaveLength(1);
+    }, { extra: [{ address: "t2", app: "claude-code", records: {} }] }));
+  }
+
+  // The transcript changes while the record is gone, so that a phrase the row shows on its return is the old one or
+  // the new one: it must be the new one, from a tick, and not the old one before.
+  t("a subagent whose record went and came back shows no phrase until a tick looks again", () => scene(mount, [
+    { id: A, title: "Review", log: lines(read("/a/first.py")) }, control(),
+  ], async s => {
+    await s.tick();
+    expectPhrase(s.row(s.subs[0]), "Review", "Reading first.py");
+    s.dropRecord(s.subs[0]);
+    await s.tick();
+    await appendFile(s.log(s.subs[0]), lines(result("ok"), edit("/a/second.py")));
+    s.addRecord(s.subs[0]);
+    expectPlain(s.row(s.subs[0]), "Review");
+    await s.m.lookup();
+    await s.tick();
+    expectPhrase(s.row(s.subs[0]), "Review", "Editing second.py");
+  }));
+
+  t("a terminal that went and came back shows no phrase for its subagent until a tick looks again", () => scene(mount, [
+    { id: A, title: "Review", log: lines(read("/a/first.py")) }, control("t2"),
+  ], async s => {
+    await s.tick();
+    expectPhrase(s.row(s.subs[0]), "Review", "Reading first.py");
+    const term = s.dropTerm("t1");
+    await s.tick();
+    await appendFile(s.log(s.subs[0]), lines(result("ok"), edit("/a/second.py")));
+    s.returnTerm(term, s.subs[0]);
+    expectPlain(s.row(s.subs[0]), "Review");
+    await s.m.lookup();
+    await s.tick();
+    expectPhrase(s.row(s.subs[0]), "Review", "Editing second.py");
+  }));
+
+  // The look that was in flight when its subagent went reads the files as they are when it runs, so what it brings is
+  // what the transcript said then. Beyond the three outcomes the contract names: drop this case if a result for a
+  // gone subagent may stay until the id returns.
+  t("a phrase that arrives after its subagent is gone is not shown when the id comes back", () => scene(mount, [
+    { id: A, title: "Review", log: lines(read("/a/first.py")) }, control(),
+  ], async s => {
+    s.shell.mode = "hold";
+    await s.m.fire();
+    s.dropRecord(s.subs[0]);
+    s.m.rows();
+    s.shell.mode = "real";
+    s.shell.deliver();
+    await s.m.settle();
+    await appendFile(s.log(s.subs[0]), lines(result("ok"), edit("/a/second.py")));
+    s.addRecord(s.subs[0]);
+    expectPlain(s.row(s.subs[0]), "Review");
+    await s.m.lookup();
+    await s.tick();
+    expectPhrase(s.row(s.subs[0]), "Review", "Editing second.py");
+  }));
+
+  // A terminal's meta and tries go with it: the six looks that found no meta file are not held against its return.
+  const GAVE_UP: Sub[] = [{ id: A, title: "Review", meta: null, log: lines(read("/a/b.py")) }, control("t2")];
+
+  t("a terminal that went and came back is looked up again, though its subagent was given up on before", () => scene(
+    mount, GAVE_UP, async s => {
+      expectPlain(s.row(s.subs[0]), "Review");
+      const term = s.dropTerm("t1");
+      await s.tick();
+      await put(s.meta(s.subs[0]), JSON.stringify({ description: "Meta 1", spawnDepth: 1 }));
+      s.returnTerm(term, s.subs[0]);
+      s.m.rows();
+      await s.m.lookup();
+      await s.tick();
+      expectPhrase(s.row(s.subs[0]), "Review", "Reading b.py");
+    },
+  ));
+
+  t("a terminal that went and came back gets six fresh looks for a subagent whose files it cannot find", () => scene(
+    mount, GAVE_UP, async s => {
+      const term = s.dropTerm("t1");
+      await s.tick();
+      s.returnTerm(term, s.subs[0]);
+      const before = s.m.calls.length;
+      s.m.rows();
+      await s.m.lookup();
+      expect(s.m.calls.length - before).toBe(6);
+    },
+  ));
+
+  // ---- A meta lookup that goes wrong does not leave its agent unlooked for good.
+
+  for (const [what, fault] of FIRST_LOOKS) {
+    t(`a subagent whose first meta lookup meets ${what} is looked up again by a later render`, () => scene(mount, [
+      { id: A, title: "Review", log: lines(read("/a/b.py")) },
+    ], async s => {
+      s.shell.next = fault;
+      await s.m.lookupAnyway();
+      s.m.rows();
+      await s.m.lookupAnyway();
+      await s.tick();
+      expectPhrase(s.row(s.subs[0]), "Review", "Reading b.py");
+    }, { lookup: false }));
+  }
 
   // ---- It follows the transcript from tick to tick.
 
@@ -1105,6 +1404,18 @@ export function defineActivityTests(label: string, mount: Mount) {
       expectPhrase(s.row(s.subs[0]), "Review", "Reading kept.py");
       expect(s.row(s.subs[0]).blob).not.toContain("boom");
     }));
+  }
+
+  for (const [what, spoil] of FAILS) {
+    t(`the view does not redraw when a tick finds nothing new because ${what}`, () => reviewed(
+      mount, lines(read("/near/kept.py")),
+      async (_row, s) => {
+        await spoil(s);
+        expect(await redraws(s)).toBe(0);
+        expect(s.ticked).toHaveLength(2);
+        expectPhrase(s.row(s.subs[0]), "Review", "Reading kept.py");
+      },
+    ));
   }
 
   t("a shell that fails shows nothing and no error, and the next tick looks again", () => scene(mount, [

@@ -116,6 +116,21 @@ function machineOf(address) {
   return address.includes("/") ? address.split("/")[0] : null;
 }
 
+// The ids of the records of a terminal that is live.
+function recordIds(t) {
+  return t.state === "live" && t.records && typeof t.records === "object" ? Object.keys(t.records) : [];
+}
+
+// The addresses ("<terminal>#<record id>") of every record the terminals hold.
+function heldRecords(all) {
+  return new Set(all.flatMap(t => recordIds(t).map(id => `${t.address}#${id}`)));
+}
+
+// The ids of the records of `t` that are working Claude Code subagents.
+function workingSubagents(t) {
+  return recordIds(t).filter(id => t.records[id]?.state === "working" && subagentRecord(t.records[id].app ?? t.report?.app, id));
+}
+
 function unescapeJson(raw) {
   try { return JSON.parse(`"${raw}"`); } catch { return ""; }
 }
@@ -250,12 +265,16 @@ export class AgentList {
     if (!cx || this.loading.has(address)) return;
     this.loading.add(address);
     cx.spawn(async cx => {
-      for (let n = await this.loadMeta(address, job); n; n = await this.loadMeta(address, job)) {
+      // A look that throws must not leave the agent marked as loading: a later render looks again.
+      try {
+        for (let n = await this.loadMeta(address, job); n; n = await this.loadMeta(address, job)) {
+          cx.notify();
+          await cx.sleep(Math.min(500 * 2 ** (n - 1), 8000));
+        }
+      } finally {
+        this.loading.delete(address);
         cx.notify();
-        await cx.sleep(Math.min(500 * 2 ** (n - 1), 8000));
       }
-      this.loading.delete(address);
-      cx.notify();
     });
   }
 
@@ -287,47 +306,75 @@ export class AgentList {
   }
 
   // Every 4 s, while the window shows, asks each machine what its working subagents do. Only this timer starts
-  // a look: rendering draws what the looks found.
+  // a look: rendering draws what the looks found. It goes by the terminals as they are now, not by what the last
+  // render saw: a block that is not shown does not render, and its timer runs on.
   poll(cx) {
+    const all = terminals();
+    this.forget(all);
     if (!window()?.visible) return;
-    for (const [machine, subs] of this.working()) {
+    for (const [machine, subs] of this.working(all)) {
       if (this.asking.has(machine)) continue;
       this.asking.add(machine);
       cx.spawn(async cx => {
-        try { await this.ask(machine, subs); } finally { this.asking.delete(machine); }
-        cx.notify();
+        let changed = false;
+        try { changed = await this.ask(machine, subs); } finally { this.asking.delete(machine); }
+        if (changed) cx.notify();
       });
     }
   }
 
+  // Lets go of what a subagent that is gone left: the phrase of a record that is gone, and, for a terminal that is
+  // gone or not live, what the meta lookups knew of its subagents, so that its return looks them up afresh. The
+  // meta of a gone record in a live terminal stays: the row of a parent that is not in the records is named by it.
+  forget(all) {
+    const held = heldRecords(all);
+    const live = new Set(all.filter(t => t.state === "live").map(t => t.address));
+    for (const address of this.activity.keys()) {
+      if (!held.has(address)) this.activity.delete(address);
+    }
+    for (const key of [...this.meta.keys(), ...this.tries.keys()]) {
+      if (live.has(key.split("#")[0])) continue;
+      this.meta.delete(key);
+      this.tries.delete(key);
+    }
+  }
+
   // The working subagents whose transcript is known, as { address, stem }, by the machine that holds it.
-  working() {
+  working(all) {
     const byMachine = new Map();
-    const live = [...this.recs.values()].flat().filter(k => !k.ghost && k.status === "working");
-    for (const k of live) {
-      const stem = this.meta.get(k.address)?.stem;
-      if (!stem) continue;
-      const machine = machineOf(k.owner);
-      byMachine.set(machine, [...(byMachine.get(machine) ?? []), { address: k.address, stem }]);
+    for (const t of all) {
+      const subs = workingSubagents(t)
+        .map(id => ({ address: `${t.address}#${id}`, stem: this.meta.get(`${t.address}#${id}`)?.stem }))
+        .filter(sub => sub.stem);
+      if (!subs.length) continue;
+      const machine = machineOf(t.address);
+      byMachine.set(machine, [...(byMachine.get(machine) ?? []), ...subs]);
     }
     return byMachine;
   }
 
   // One look, in one exec, at the transcripts of `subs` on `machine`. A phrase replaces the last one; a finished
-  // subagent loses it; a look that finds nothing, or fails, leaves what the row shows.
+  // subagent loses it; a look that finds nothing, or fails, leaves what the row shows; what it brings for a
+  // subagent that is gone by then is dropped. Says whether any phrase was added, changed or removed.
   async ask(machine, subs) {
     let out = "";
     try { out = (await exec("sh", ["-c", ACTIVITY, "sh", ...subs.map(sub => sub.stem)], { on: machine, timeout: 8000 })).stdout ?? ""; } catch {}
+    const held = heldRecords(terminals());
+    let changed = false;
     for (const line of out.split("\n")) {
       const [position, ...fields] = line.split("\t");
       const sub = subs[Number(position) - 1];
-      if (!sub) continue;
-      if (!fields.length) this.activity.delete(sub.address);
-      else if (fields.length === 4) {
+      if (!sub || !held.has(sub.address)) continue;
+      if (!fields.length) {
+        changed = this.activity.delete(sub.address) || changed;
+      } else if (fields.length === 4) {
         const [name, file, description, pattern] = fields.map(unescapeJson);
-        this.activity.set(sub.address, activityPhrase({ name, file, description, pattern }));
+        const phrase = activityPhrase({ name, file, description, pattern });
+        changed = this.activity.get(sub.address) !== phrase || changed;
+        this.activity.set(sub.address, phrase);
       }
     }
+    return changed;
   }
 
   // Each agent's sub-agent records as helpers shaped like terminals, so the tree, the fold

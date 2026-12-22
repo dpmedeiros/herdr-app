@@ -61,20 +61,23 @@ type Exec = (...args: any[]) => Promise<{ stdout: string }>;
 type RenderOptions = { theme?: object; window?: () => unknown; persist?: boolean; cx?: any };
 function render(terms: Term[], rail = false, exec: Exec = async () => ({ stdout: "" }), opts: RenderOptions = {}) {
   const program = { name: "Agent", key: "agent", agent: true };
-  const list = terms.filter(k => !k.parent).map((k, i) => ({
-    address: k.address, pane: `p-${k.address}`, tab: `tab-${k.address}`, space: "s1", space_name: "Project",
-    program, title: `Task ${k.address}`, status: k.status ?? "idle", seq: i,
-  }));
+  // Read at each call, as the app's data is: a case that takes a terminal out of `terms` takes its agent out too.
+  function listed() {
+    return terms.filter(k => !k.parent).map((k, i) => ({
+      address: k.address, pane: `p-${k.address}`, tab: `tab-${k.address}`, space: "s1", space_name: "Project",
+      program, title: `Task ${k.address}`, status: k.status ?? "idle", seq: i,
+    }));
+  }
   const runs: unknown[][] = [];
   const calls: unknown[][] = [];
   const spawned: ((cx: unknown) => Promise<void>)[] = [];
   const globals = {
-    agents: () => list,
+    agents: listed,
     terminals: () => terms.map(k => ({ address: k.address, parent: k.parent ?? null, state: "live", status: k.status ?? "idle", program, labels: {}, report: { app: k.app }, foreground: "foreground" in k ? k.foreground : { pid: 7 }, records: k.records ?? {} })),
-    panes: () => list.map(a => ({ tab: a.tab, terminal: a.address, program, title: a.title })), focused: () => null,
-    spaces: () => [{ tabs: list.map(a => ({ id: a.tab, name: a.title, named: true })) }],
+    panes: () => listed().map(a => ({ tab: a.tab, terminal: a.address, program, title: a.title })), focused: () => null,
+    spaces: () => [{ tabs: listed().map(a => ({ id: a.tab, name: a.title, named: true })) }],
     hc: async () => ({ code: 0 }), run: (...args: unknown[]) => runs.push(args), shared: () => null,
-    setAgentOrder() {}, window: opts.window ?? (() => null), layoutOptions: () => ({}), checking: () => false,
+    setAgentOrder() {}, window: opts.window ?? (() => null), layoutOptions: () => ({}),
     exec: (...args: unknown[]) => { calls.push(args); return exec(...args); },
     div: element, image: element, svg: element, h_flex: element, v_flex: element,
     localStorage: { getItem: (key: string) => key === "idle.open" ? "true" : null, setItem() {} },

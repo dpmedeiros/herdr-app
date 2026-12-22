@@ -176,9 +176,10 @@ the highlighted line shows where it will land.
   `{app, state, title}`). The default sidebar and the `agents` mod list the
   sub-agents among them (Claude Code's subagents, Hermes's helpers) under their
   agent; clicking one goes to the agent. A working Claude Code subagent also
-  shows its latest tool call (a phrase such as "Reading main.js", never a
-  command or text) on a dim second line, read from its transcript every 4 s
-  while the window is visible. A hidden record that waits for the
+  shows its latest tool call as a short phrase on a dim second line: the tool's
+  file name, a Bash or Agent description, or a Grep or Glob pattern, never the
+  Bash command, edit text or written content. It is read from the transcript
+  every 4 s while the window is visible. A hidden record that waits for the
   user still shows its idle agent as needing you.
   Ctrl-click (Cmd-click on macOS) a live terminal address in terminal text to
   peek at it. Bare addresses refer to the machine of the terminal showing them;

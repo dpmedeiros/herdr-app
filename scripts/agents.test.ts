@@ -9,9 +9,7 @@ const source = (await readFile(new URL("../defaults/mods/agents/main.js", import
   .replace(/^import .*;\n/gm, "").replace("export default class Agents", "class Agents");
 
 // `initCx` is the cx the mod's init gets: a test that drives the mod's timers brings its own.
-function harness(pins: string[], extra: Record<string, unknown> = {}, initCx: unknown = { timer: { every() {} } }) {
-  // `checking` is the mod API's guard for work that a `herdr-app check` must not start; init may ask it.
-  const globals = { checking: () => false, ...extra };
+function harness(pins: string[], globals: Record<string, unknown> = {}, initCx: unknown = { timer: { every() {} } }) {
   const data = new Map([["pins", JSON.stringify(pins)]]);
   const writes: unknown[] = [];
   const storage = { getItem: (k: string) => data.get(k) ?? null, setItem: (k: string, v: string) => data.set(k, v), removeItem: (k: string) => data.delete(k) };
